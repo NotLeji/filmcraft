@@ -90,6 +90,14 @@ pub fn register() -> Availability {
         filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, ffmpeg::export::hevc_available);
         ffmpeg::export::warm_hevc_probe();
     }
+    // AV1 through ffmpeg where the native encoders cannot do it (and as a fallback where
+    // they can): the probe is cached and warmed off the UI thread, like the native ones.
+    // Where no AV1 hardware encoder exists this falls back to the libsvtav1 software encoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        filmcraft_export::register_format_probe(filmcraft_export::Format::Av1, ffmpeg::export::av1_available);
+        ffmpeg::export::warm_av1_probe();
+    }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     filmcraft_export::register_encoder(nvenc::export::factory);
     #[cfg(target_os = "macos")]

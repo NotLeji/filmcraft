@@ -13,12 +13,16 @@
 //!   with an error that says why; when this machine has no ffmpeg H.265 encoder at all,
 //!   [`filmcraft_export::available`] says so and the factory returns `None` (the export's own
 //!   "encoder not available" error).
+//! - AV1 (`Format::Av1`): like H.265, there is no built-in encoder, so the Hardware encoding
+//!   toggle does not apply and choosing the format is the opt-in. Where no AV1 hardware
+//!   encoder exists ffmpeg falls back to the libsvtav1 software encoder (slow, but an option);
+//!   the same "what ffmpeg cannot do" errors and "encoder not available" path apply.
 //!
 //! Pictures go in as `yuv420p` on ffmpeg's stdin; a fragmented MP4 comes back on its stdout
 //! ([`super::mp4`]) with exact sample timing, so B-frames stay correct. 8-bit SDR only: an
 //! HDR export is declined, and an HDR sequence is tone-mapped to SDR as before. A missing
 //! ffmpeg binary is never a crash: the factory declines and the export falls back (H.264) or
-//! reports "encoder not available" (H.265), naming the binary it looked for.
+//! reports "encoder not available" (H.265 / AV1), naming the binary it looked for.
 //!
 //! The ffmpeg child is supervised: its stdout is drained on a reader thread (no pipe
 //! deadlock), its stderr tail is captured for error reports, and a wedged child is killed
@@ -33,7 +37,7 @@ use std::time::{Duration, Instant};
 use filmcraft_export::{
     BitrateMode, EncodedPacket, EncoderFrame, ExportError, ExportSettings, FieldOrder, Format, H264Pass, HardwareEncoding, Result, VideoEncoder,
 };
-use filmcraft_isobmff::{AvcConfig, HevcConfig, SampleEntry};
+use filmcraft_isobmff::{Av1Config, AvcConfig, CodecConfig, FourCc, HevcConfig, SampleEntry};
 use filmcraft_time::FrameRate;
 
 use super::mp4::FragReader;
@@ -63,19 +67,20 @@ struct FfmpegConfig {
     keyint: u32,
     /// Whether the picked encoder is hardware (what the export hardware-encoder counters count).
     hw: bool,
-    /// Whether this is an HEVC export (the placeholder entry differs per codec).
-    hevc: bool,
+    /// Which codec this export is (the placeholder entry differs per codec).
+    codec: Codec,
 }
 
 /// Why ffmpeg does not take this export (the next encoder does, for H.264), or the encoder's
 /// configuration.
 fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings, encoder: &str) -> std::result::Result<FfmpegConfig, String> {
     let hevc = format == Format::Hevc;
-    if !(format == Format::H264 || hevc) || s.format.is_mxf() {
-        return Err("only MP4 / MOV H.264 and H.265 exports".into());
+    let av1 = format == Format::Av1;
+    if !(format == Format::H264 || hevc || av1) || s.format.is_mxf() {
+        return Err("only MP4 / MOV H.264, H.265 and AV1 exports".into());
     }
-    // HEVC has no software encoder: choosing the format is the opt-in, the toggle does not apply
-    if !hevc && s.hardware_encoding != HardwareEncoding::Auto {
+    // HEVC and AV1 have no built-in encoder: choosing the format is the opt-in, the toggle does not apply
+    if !hevc && !av1 && s.hardware_encoding != HardwareEncoding::Auto {
         return Err("hardware encoding is off".into());
     }
     if s.signal.is_hdr() {
@@ -120,7 +125,8 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings, e
         rate_args(encoder, &rate, &mut Vec::new()).map_err(|why| format!("{encoder}: {why}"))?;
     }
     let keyint = s.keyframe_distance.filter(|k| *k > 0).unwrap_or_else(|| (f64::from(fps_num) / f64::from(fps_den) * 2.0).round().max(1.0) as u32);
-    Ok(FfmpegConfig { encoder: encoder.to_string(), width: w, height: h, fps_num, fps_den, rate, keyint, hw: probe::is_hardware_encoder(encoder), hevc })
+    let codec = if av1 { Codec::Av1 } else if hevc { Codec::Hevc } else { Codec::H264 };
+    Ok(FfmpegConfig { encoder: encoder.to_string(), width: w, height: h, fps_num, fps_den, rate, keyint, hw: probe::is_hardware_encoder(encoder), codec })
 }
 
 /// The ffmpeg arguments for one rate-control mode on one encoder family. Hardware encoders
@@ -192,6 +198,20 @@ fn rate_args(encoder: &str, rate: &RateControl, out: &mut Vec<String>) -> std::r
                 bitrate_args("maxrate", *max_kbps, out);
             }
             RateControl::Cqp { qp } => out.extend(["-qp".to_string(), qp.to_string()]),
+        }
+    } else if encoder == "libsvtav1" || encoder == "libaom-av1" {
+        match rate {
+            RateControl::Cbr { kbps, max_kbps } => {
+                bitrate_args("b:v", *kbps, out);
+                bitrate_args("maxrate", *max_kbps, out);
+                bitrate_args("bufsize", *max_kbps, out);
+            }
+            RateControl::Vbr { target_kbps: kbps, max_kbps } => {
+                bitrate_args("b:v", *kbps, out);
+                bitrate_args("maxrate", *max_kbps, out);
+            }
+            // both software AV1 encoders spell constant quality as -crf (0..=63)
+            RateControl::Cqp { qp } => out.extend(["-crf".to_string(), qp.to_string()]),
         }
     } else {
         return Err(format!("unknown ffmpeg encoder {encoder}"));
@@ -369,7 +389,7 @@ fn open(cfg: &FfmpegConfig) -> std::result::Result<FfmpegEncoder, String> {
         deferred: Mutex::new(None),
         media_start: None,
         hw: cfg.hw,
-        hevc: cfg.hevc,
+        codec: cfg.codec,
         dead: false,
         saw_done: false,
     })
@@ -406,8 +426,8 @@ pub struct FfmpegEncoder {
     /// Edit-list offset (B-frame delay), once the first fragment's timing is known.
     media_start: Option<i64>,
     hw: bool,
-    /// Whether this is an HEVC export (the placeholder entry differs per codec).
-    hevc: bool,
+    /// Which codec this export is (the placeholder entry differs per codec).
+    codec: Codec,
     /// The child is gone (failed or finished early): further calls are errors, not hangs.
     dead: bool,
     /// The reader reported EOF before `flush`: the child ended mid-export.
@@ -456,8 +476,8 @@ impl FfmpegEncoder {
     /// the muxer is configured with it, then `encode`/`flush` reports the real error.
     fn placeholder_entry(&self) -> SampleEntry {
         let (w, h) = (self.w as u16, self.h as u16);
-        if self.hevc {
-            SampleEntry::hevc(
+        match self.codec {
+            Codec::Hevc => SampleEntry::hevc(
                 HevcConfig {
                     general_profile_space: 0,
                     general_tier_flag: false,
@@ -479,9 +499,9 @@ impl FfmpegEncoder {
                 },
                 w,
                 h,
-            )
-        } else {
-            SampleEntry::avc(AvcConfig::new(Vec::new(), Vec::new(), 4), w, h)
+            ),
+            Codec::Av1 => SampleEntry::video(FourCc(*b"av01"), CodecConfig::Av1(Av1Config::default()), w, h),
+            Codec::H264 => SampleEntry::avc(AvcConfig::new(Vec::new(), Vec::new(), 4), w, h),
         }
     }
 
@@ -672,9 +692,10 @@ pub fn factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettin
     // The ffmpeg H.264 path exists for hardware acceleration. When ffmpeg would only use
     // its software encoder (libx264), decline and let the built-in software encoder handle
     // it: there is no speed or quality win in shelling out to libx264, and the built-in's
-    // output is what the export workflow tests expect. (HEVC has no built-in encoder, so
+    // output is what the export workflow tests expect. (HEVC and AV1 have no built-in encoder, so
     // ffmpeg is always the path there, hardware or software.)
     if format != Format::Hevc
+        && format != Format::Av1
         && let Some(name) = encoder
         && !probe::is_hardware_encoder(name)
     {
@@ -699,7 +720,13 @@ pub fn factory_with_encoder(
 }
 
 fn select_encoder_for(format: Format) -> Option<&'static str> {
-    probe::select_encoder(if format == Format::Hevc { Codec::Hevc } else { Codec::H264 })
+    probe::select_encoder(if format == Format::Hevc {
+        Codec::Hevc
+    } else if format == Format::Av1 {
+        Codec::Av1
+    } else {
+        Codec::H264
+    })
 }
 
 /// The factory with its two machine-touching steps passed in, so tests can decline and fail
@@ -714,12 +741,13 @@ fn factory_with(
     open: impl FnOnce(&FfmpegConfig) -> std::result::Result<FfmpegEncoder, String>,
 ) -> Option<Result<Box<dyn VideoEncoder>>> {
     let hevc = format == Format::Hevc;
+    let av1 = format == Format::Av1;
     let declined = |why: &str| {
         log::info!("ffmpeg encoding declined: {why}");
         filmcraft_export::note_hw_encode_declined();
         None
     };
-    // no ffmpeg encoder on this machine: H.264 falls through to the next factory, H.265 to
+    // no ffmpeg encoder on this machine: H.264 falls through to the next factory, H.265 and AV1 to
     // the export's own "encoder not available"
     let Some(encoder) = encoder else { return declined("no ffmpeg encoder") };
     let cfg = match config(format, w, h, rate, s, encoder) {
@@ -734,12 +762,18 @@ fn factory_with(
             Some(Ok(Box::new(enc)))
         }
         // the encoder was probed but the spawn failed: for H.264 the software encoder takes
-        // over; for H.265 nothing else can, so the export fails naming ffmpeg (loud, not a
+        // over; for H.265 and AV1 nothing else can, so the export fails naming ffmpeg (loud, not a
         // silent "encoder not available")
         Err(why) => {
             log::info!("ffmpeg encoding failed: {why}");
             filmcraft_export::note_hw_encode_declined();
-            if hevc { Some(Err(ExportError::Unsupported(format!("H.265 export with ffmpeg: {why}")))) } else { None }
+            if hevc {
+                Some(Err(ExportError::Unsupported(format!("H.265 export with ffmpeg: {why}"))))
+            } else if av1 {
+                Some(Err(ExportError::Unsupported(format!("AV1 export with ffmpeg: {why}"))))
+            } else {
+                None
+            }
         }
     }
 }
@@ -752,6 +786,16 @@ pub fn hevc_available() -> bool {
 /// Ask [`hevc_available`] ahead of time, off the UI thread.
 pub fn warm_hevc_probe() {
     probe::warm_hevc_probe()
+}
+
+/// Whether an AV1 export through ffmpeg is possible on this machine (cached).
+pub fn av1_available() -> bool {
+    probe::av1_available()
+}
+
+/// Ask [`av1_available`] ahead of time, off the UI thread.
+pub fn warm_av1_probe() {
+    probe::warm_av1_probe()
 }
 
 #[cfg(test)]
@@ -775,11 +819,15 @@ mod tests {
         let s = settings(BitrateMode::Cqp);
         declined(Format::H264, 640, 360, &s, None);
         declined(Format::Hevc, 640, 360, &s, None);
+        declined(Format::Av1, 640, 360, &s, None);
         // hardware encoding off: the built-in encoder's turn
         let off = ExportSettings { hardware_encoding: HardwareEncoding::Off, ..settings(BitrateMode::Vbr1Pass) };
         declined(Format::H264, 640, 360, &off, Some("libx264"));
         // the toggle does not apply to HEVC (no software encoder)
         assert!(cfg_for(Format::Hevc, BitrateMode::Vbr1Pass, "libx265").is_ok());
+        // the toggle does not apply to AV1 either (no built-in encoder)
+        let off_av1 = ExportSettings { hardware_encoding: HardwareEncoding::Off, ..settings(BitrateMode::Vbr1Pass) };
+        assert!(config(Format::Av1, 640, 360, FrameRate::FPS_24, &off_av1, "libsvtav1").is_ok());
         // the rest is not ffmpeg's
         declined(Format::ProRes, 640, 360, &s, Some("libx264"));
         let mxf = ExportSettings { format: Format::MxfOp1a, ..settings(BitrateMode::Vbr1Pass) };
@@ -790,6 +838,8 @@ mod tests {
         declined(Format::Hevc, 640, 360, &hdr, Some("libx265"));
         declined(Format::H264, 640, 360, &settings(BitrateMode::Vbr2Pass), Some("libx264"));
         declined(Format::H264, 640, 360, &settings(BitrateMode::Crf), Some("libx264"));
+        declined(Format::Av1, 640, 360, &settings(BitrateMode::Crf), Some("libsvtav1"));
+        declined(Format::Av1, 640, 360, &settings(BitrateMode::Vbr2Pass), Some("libsvtav1"));
         let interlaced = ExportSettings { field_order: FieldOrder::UpperFirst, ..s.clone() };
         declined(Format::H264, 640, 360, &interlaced, Some("libx264"));
         let sar = ExportSettings { pixel_aspect: Some((4, 3)), ..s.clone() };
@@ -813,6 +863,10 @@ mod tests {
         assert_eq!(c.rate, RateControl::Cbr { kbps: 4000, max_kbps: 6000 });
         assert!(!c.hw);
         assert_eq!(c.encoder, "libx265");
+        let c = cfg_for(Format::Av1, BitrateMode::Cqp, "libsvtav1").unwrap();
+        assert_eq!(c.rate, RateControl::Cqp { qp: 20 });
+        assert!(!c.hw);
+        assert_eq!(c.encoder, "libsvtav1");
         // the quantizer is clamped into the 0..=51 range the encoders take
         let mut s = settings(BitrateMode::Cqp);
         s.cqp = 200;
@@ -822,7 +876,14 @@ mod tests {
     #[test]
     fn argv_spells_every_encoder_family() {
         let args = |encoder: &str, mode: BitrateMode| {
-            let cfg = cfg_for(if encoder.starts_with("hevc") { Format::Hevc } else { Format::H264 }, mode, encoder).unwrap();
+            let format = if encoder.starts_with("hevc") {
+                Format::Hevc
+            } else if encoder.starts_with("av1") || encoder == "libsvtav1" || encoder == "libaom-av1" {
+                Format::Av1
+            } else {
+                Format::H264
+            };
+            let cfg = cfg_for(format, mode, encoder).unwrap();
             argv(&cfg).unwrap().join(" ")
         };
         // Quick Sync Video: constant quality is -global_quality (ICQ)
@@ -846,6 +907,24 @@ mod tests {
         assert!(sw.contains("-c:v libx264 -qp 20"), "{sw}");
         let sw_cbr = args("libx264", BitrateMode::Cbr);
         assert!(sw_cbr.contains("-b:v 4000k -maxrate 6000k -bufsize 6000k"), "{sw_cbr}");
+        // AV1: hardware families reuse their own rate-control spellings, the software
+        // encoders use -crf
+        let svt = args("libsvtav1", BitrateMode::Cqp);
+        assert!(svt.contains("-c:v libsvtav1 -crf 20"), "{svt}");
+        let svt_cbr = args("libsvtav1", BitrateMode::Cbr);
+        assert!(svt_cbr.contains("-b:v 4000k -maxrate 6000k -bufsize 6000k"), "{svt_cbr}");
+        let aom = args("libaom-av1", BitrateMode::Cqp);
+        assert!(aom.contains("-c:v libaom-av1 -crf 20"), "{aom}");
+        let av1_qsv = args("av1_qsv", BitrateMode::Cqp);
+        assert!(av1_qsv.contains("-c:v av1_qsv -global_quality 20"), "{av1_qsv}");
+        let av1_vaapi = args("av1_vaapi", BitrateMode::Cqp);
+        assert!(av1_vaapi.contains("-qp 20"), "{av1_vaapi}");
+        // the AV1 command lines pipe raw video in and fragmented MP4 out, like the others
+        for a in [&svt, &aom] {
+            assert!(a.contains("-f rawvideo -pix_fmt yuv420p -s 640x360 -framerate 24/1 -i pipe:0"), "{a}");
+            assert!(a.contains("-f mp4 -movflags frag_keyframe+empty_moov+default_base_moof pipe:1"), "{a}");
+            assert!(a.contains("-video_track_timescale 24"), "{a}");
+        }
         // every command line pipes raw video in and fragmented MP4 out
         for a in [&qsv, &nvenc, &sw] {
             assert!(a.contains("-f rawvideo -pix_fmt yuv420p -s 640x360 -framerate 24/1 -i pipe:0"), "{a}");
@@ -866,6 +945,12 @@ mod tests {
         let e = match err(Format::Hevc) {
             Some(Err(e)) => e,
             _ => panic!("expected the HEVC export to fail"),
+        };
+        assert!(e.to_string().contains("ffmpeg"), "{e}");
+        // AV1: nothing else can take it either, so the export fails naming ffmpeg
+        let e = match err(Format::Av1) {
+            Some(Err(e)) => e,
+            _ => panic!("expected the AV1 export to fail"),
         };
         assert!(e.to_string().contains("ffmpeg"), "{e}");
     }

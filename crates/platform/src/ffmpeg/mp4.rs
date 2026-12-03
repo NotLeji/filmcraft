@@ -1,7 +1,7 @@
 //! Minimal fragmented-MP4 reader for the ffmpeg child process.
 //!
 //! ffmpeg runs with `-f mp4 -movflags frag_keyframe+empty_moov+default_base_moof`, so its
-//! stdout is: `ftyp`, `moov` (carrying the `avcC` / `hvcC` sample entry and the track
+//! stdout is: `ftyp`, `moov` (carrying the `avcC` / `hvcC` / `av1C` sample entry and the track
 //! timescale we asked for), then one `moof` + `mdat` pair per GOP. The fragment sample tables
 //! (`trun`) give exact per-sample sizes, sync flags, durations and composition offsets, so
 //! B-frames stay correct without any timestamp guessing, and the `mdat` payloads are already
@@ -13,7 +13,9 @@
 use std::io::{BufReader, Read};
 
 use filmcraft_export::{EncodedPacket, ExportError, Result};
-use filmcraft_isobmff::{AvcConfig, HevcConfig, SampleEntry};
+use filmcraft_isobmff::{Av1Config, AvcConfig, CodecConfig, FourCc, HevcConfig, SampleEntry};
+
+use super::probe::Codec;
 
 /// Sanity caps: a corrupt box size must not balloon an allocation.
 const MAX_MOOV: u64 = 64 << 20;
@@ -22,10 +24,10 @@ const MAX_MDAT: u64 = 1 << 30;
 
 /// The parsed init segment.
 pub struct InitInfo {
-    /// MP4 sample entry from the `avcC` / `hvcC` box.
+    /// MP4 sample entry from the `avcC` / `hvcC` / `av1C` box.
     pub entry: SampleEntry,
-    /// Whether the stream is HEVC (else H.264).
-    pub hevc: bool,
+    /// Which codec the stream is.
+    pub codec: Codec,
 }
 
 struct BoxHeader {
@@ -301,20 +303,25 @@ fn parse_trak(trak: &[u8], w: u16, h: u16, timescale: u32) -> Result<Option<Init
     let mut ec = Cur::new(entry);
     ec.skip(78)?;
     let entry_children = ec.children()?;
-    let (entry, hevc) = match entry_typ {
+    let (entry, codec) = match entry_typ {
         t if t == b"avc1" || t == b"avc2" => {
             let avcc = Cur::child(&entry_children, b"avcC").ok_or_else(|| ExportError::Encode("ffmpeg: avc1 without avcC".into()))?;
             let cfg = AvcConfig::parse(avcc).map_err(|e| ExportError::Encode(format!("ffmpeg: unreadable avcC: {e:?}")))?;
-            (SampleEntry::avc(cfg, w, h), false)
+            (SampleEntry::avc(cfg, w, h), Codec::H264)
         }
         t if t == b"hev1" || t == b"hvc1" => {
             let hvcc = Cur::child(&entry_children, b"hvcC").ok_or_else(|| ExportError::Encode("ffmpeg: hvc1 without hvcC".into()))?;
             let cfg = HevcConfig::parse(hvcc).map_err(|e| ExportError::Encode(format!("ffmpeg: unreadable hvcC: {e:?}")))?;
-            (SampleEntry::hevc(cfg, w, h), true)
+            (SampleEntry::hevc(cfg, w, h), Codec::Hevc)
+        }
+        t if t == b"av01" => {
+            let av1c = Cur::child(&entry_children, b"av1C").ok_or_else(|| ExportError::Encode("ffmpeg: av01 without av1C".into()))?;
+            let cfg = Av1Config::parse(av1c).map_err(|e| ExportError::Encode(format!("ffmpeg: unreadable av1C: {e:?}")))?;
+            (SampleEntry::video(FourCc(*b"av01"), CodecConfig::Av1(cfg), w, h), Codec::Av1)
         }
         _ => return Err(ExportError::Encode(format!("ffmpeg: unexpected sample entry {t}", t = typ_str(entry_typ)))),
     };
-    Ok(Some(InitInfo { entry, hevc }))
+    Ok(Some(InitInfo { entry, codec }))
 }
 
 /// One parsed sample: absolute file offset and length in `mdat`, timing, sync flag.
@@ -464,8 +471,14 @@ mod tests {
         b
     }
 
-    /// moov with one video track: mdhd timescale, avc1/avcC, trex defaults.
-    fn moov(timescale: u32) -> Vec<u8> {
+    /// A minimal av1C: marker + version, profile 0, 8-bit 4:2:0, no delay, no OBUs
+    /// (the parser only needs the four fixed bytes; the OBUs may be empty).
+    fn av1c() -> Vec<u8> {
+        vec![0x81, 0x00, 0x00, 0x00]
+    }
+
+    /// moov with one video track: mdhd timescale, the given sample entry, trex defaults.
+    fn moov_with(timescale: u32, entry: Vec<u8>) -> Vec<u8> {
         let mdhd = {
             let mut p = vec![0u8; 4]; // version + flags
             p.extend_from_slice(&0u32.to_be_bytes()); // creation
@@ -480,14 +493,9 @@ mod tests {
         hdlr_p.extend_from_slice(b"vide");
         hdlr_p.extend_from_slice(b"VideoHandler\0");
         let hdlr = bx(b"hdlr", &hdlr_p);
-        let avc1 = {
-            let mut p = vec![0u8; 78]; // visual sample entry fixed fields
-            p.extend_from_slice(&bx(b"avcC", &avcc()));
-            bx(b"avc1", &p)
-        };
         let mut stsd_p = vec![0u8; 8]; // version + flags + entry_count
         stsd_p[7] = 1;
-        stsd_p.extend_from_slice(&avc1);
+        stsd_p.extend_from_slice(&entry);
         let stbl = bx(b"stbl", &bx(b"stsd", &stsd_p));
         let minf = bx(b"minf", &stbl);
         let mut mdia_p = Vec::new();
@@ -507,6 +515,20 @@ mod tests {
         moov_p.extend_from_slice(&trak);
         moov_p.extend_from_slice(&mvex);
         bx(b"moov", &moov_p)
+    }
+
+    /// moov with one video track: mdhd timescale, avc1/avcC, trex defaults.
+    fn moov(timescale: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 78]; // visual sample entry fixed fields
+        p.extend_from_slice(&bx(b"avcC", &avcc()));
+        moov_with(timescale, bx(b"avc1", &p))
+    }
+
+    /// moov with one video track: mdhd timescale, av01/av1C, trex defaults.
+    fn moov_av1(timescale: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 78]; // visual sample entry fixed fields
+        p.extend_from_slice(&bx(b"av1C", &av1c()));
+        moov_with(timescale, bx(b"av01", &p))
     }
 
     /// moof + mdat for two samples: an IDR (sync) then a P frame (non-sync), durations of 1,
@@ -569,10 +591,21 @@ mod tests {
         stream.extend_from_slice(&moov(30));
         let mut r = FragReader::new(&stream[..]);
         let init = r.read_init(64, 64, 30).unwrap();
-        assert!(!init.hevc);
+        assert_eq!(init.codec, Codec::H264);
         // a bogus timescale is rejected: timestamps would silently go wrong
         let mut r = FragReader::new(&stream[..]);
         assert!(r.read_init(64, 64, 25).is_err());
+    }
+
+    #[test]
+    fn init_segment_yields_an_av1_sample_entry() {
+        let ftyp = bx(b"ftyp", b"isom");
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&ftyp);
+        stream.extend_from_slice(&moov_av1(30));
+        let mut r = FragReader::new(&stream[..]);
+        let init = r.read_init(64, 64, 30).unwrap();
+        assert_eq!(init.codec, Codec::Av1);
     }
 
     #[test]

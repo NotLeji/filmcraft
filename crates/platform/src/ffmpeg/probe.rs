@@ -24,6 +24,7 @@ pub const ENV_ENCODER: &str = "FILMCRAFT_FFMPEG_ENCODER";
 pub enum Codec {
     H264,
     Hevc,
+    Av1,
 }
 
 #[cfg(target_os = "windows")]
@@ -43,6 +44,15 @@ const HEVC_CANDIDATES: &[&str] = &["hevc_videotoolbox", "libx265"];
 const HEVC_CANDIDATES: &[&str] = &["hevc_qsv", "hevc_vaapi", "hevc_nvenc", "libx265"];
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 const HEVC_CANDIDATES: &[&str] = &["libx265"];
+
+#[cfg(target_os = "windows")]
+const AV1_CANDIDATES: &[&str] = &["av1_nvenc", "av1_qsv", "av1_amf", "libsvtav1", "libaom-av1"];
+#[cfg(target_os = "macos")]
+const AV1_CANDIDATES: &[&str] = &["av1_videotoolbox", "libsvtav1", "libaom-av1"];
+#[cfg(target_os = "linux")]
+const AV1_CANDIDATES: &[&str] = &["av1_qsv", "av1_vaapi", "av1_nvenc", "libsvtav1", "libaom-av1"];
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+const AV1_CANDIDATES: &[&str] = &["libsvtav1", "libaom-av1"];
 
 /// Whether `bin` starts and reports its version (a cheap liveness check, not a version gate).
 fn runs(bin: &Path) -> bool {
@@ -108,13 +118,14 @@ fn encoder_runs(bin: &Path, name: &str) -> bool {
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
-/// Parse [`ENV_ENCODER`]'s value for `codec`: `Some(name)` from `h264:<name>,hevc:<name>`
-/// pairs or a bare name applying to both codecs.
+/// Parse [`ENV_ENCODER`]'s value for `codec`: `Some(name)` from `h264:<name>,hevc:<name>,av1:<name>`
+/// pairs or a bare name applying to every codec.
 fn parse_forced(v: &str, codec: Codec) -> Option<&str> {
     if v.contains(':') {
         let want = match codec {
             Codec::H264 => "h264",
             Codec::Hevc => "hevc",
+            Codec::Av1 => "av1",
         };
         for pair in v.split(',') {
             let (k, name) = pair.split_once(':')?;
@@ -140,9 +151,11 @@ fn forced_encoder(codec: Codec) -> Option<&'static str> {
 pub fn select_encoder(codec: Codec) -> Option<&'static str> {
     static H264: OnceLock<Option<&'static str>> = OnceLock::new();
     static HEVC: OnceLock<Option<&'static str>> = OnceLock::new();
+    static AV1: OnceLock<Option<&'static str>> = OnceLock::new();
     let (slot, cands) = match codec {
         Codec::H264 => (&H264, H264_CANDIDATES),
         Codec::Hevc => (&HEVC, HEVC_CANDIDATES),
+        Codec::Av1 => (&AV1, AV1_CANDIDATES),
     };
     *slot.get_or_init(|| {
         if let Some(forced) = forced_encoder(codec) {
@@ -186,6 +199,26 @@ pub fn warm_hevc_probe() {
     });
 }
 
+/// Whether an AV1 export through ffmpeg is possible on this machine (cached): what offers
+/// `Format::Av1` in the export dialog on systems without a native AV1 encoder.
+pub fn av1_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| select_encoder(Codec::Av1).is_some())
+}
+
+/// Ask [`av1_available`] ahead of time, off the UI thread.
+pub fn warm_av1_probe() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("filmcraft-ffmpeg-probe".into()).spawn(|| {
+            let _ = std::panic::catch_unwind(av1_available);
+        });
+        if let Err(why) = spawned {
+            log::info!("ffmpeg AV1 probe not started ahead of time: {why}");
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,11 +233,14 @@ mod tests {
         assert_eq!(parse_forced("h264: ,hevc:libx265", Codec::H264), None);
         assert_eq!(parse_forced("", Codec::H264), None);
         assert_eq!(parse_forced("   ", Codec::Hevc), None);
+        assert_eq!(parse_forced("av1:libsvtav1", Codec::Av1), Some("libsvtav1"));
+        assert_eq!(parse_forced("h264:libx264,hevc:libx265,av1:libsvtav1", Codec::Av1), Some("libsvtav1"));
+        assert_eq!(parse_forced("h264:libx264,hevc:libx265", Codec::Av1), None);
     }
 
     #[test]
     fn every_candidate_list_ends_in_a_software_fallback() {
-        for list in [H264_CANDIDATES, HEVC_CANDIDATES] {
+        for list in [H264_CANDIDATES, HEVC_CANDIDATES, AV1_CANDIDATES] {
             assert!(!list.is_empty());
             let last = list.last().unwrap();
             assert!(last.starts_with("lib"), "last candidate should be software, got {last}");
@@ -213,7 +249,7 @@ mod tests {
 
     #[test]
     fn hardware_detection_covers_the_candidate_lists() {
-        for name in H264_CANDIDATES.iter().chain(HEVC_CANDIDATES) {
+        for name in H264_CANDIDATES.iter().chain(HEVC_CANDIDATES).chain(AV1_CANDIDATES) {
             assert_eq!(is_hardware_encoder(name), !name.starts_with("lib"));
         }
     }
